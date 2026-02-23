@@ -1,0 +1,1326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Philipp's Pitcher</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background: #1a1a1a;
+            color: #fff;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 20px;
+        }
+        
+        h1 {
+            margin: 0;
+            font-size: 24px;
+        }
+        
+        .controls {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+        }
+        
+        select, button {
+            padding: 10px 15px;
+            font-size: 14px;
+            border-radius: 5px;
+            border: none;
+            cursor: pointer;
+        }
+        
+        select {
+            background: #333;
+            color: #fff;
+            min-width: 200px;
+        }
+        
+        button {
+            background: #4CAF50;
+            color: white;
+            transition: background 0.3s;
+        }
+        
+        button:hover {
+            background: #45a049;
+        }
+        
+        button:disabled {
+            background: #666;
+            cursor: not-allowed;
+        }
+        
+        button.stop {
+            background: #f44336;
+        }
+        
+        button.stop:hover {
+            background: #da190b;
+        }
+        
+        canvas {
+            border: 2px solid #444;
+            border-radius: 5px;
+            background: #000;
+        }
+        
+        .info {
+            font-size: 12px;
+            color: #999;
+            max-width: 800px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <h1>Philipp's Pitcher</h1>
+    
+    <div class="controls">
+        <select id="micSelect">
+            <option value="">Select Microphone</option>
+        </select>
+        <select id="plotType">
+            <option value="spectrogram">Spectrogram (30s)</option>
+            <option value="fft">Live FFT</option>
+            <option value="circular">Circular Octave Plot</option>
+            <option value="single">Single Semitone Zoom</option>
+        </select>
+        <button id="startBtn">Start</button>
+        <button id="stopBtn" class="stop" disabled>Stop</button>
+    </div>
+    
+    <canvas id="spectrogram" width="900" height="500"></canvas>
+    
+    <div class="info" id="infoText">
+        Lower frequencies at the bottom, higher frequencies at the top. 
+        Brightness represents amplitude. Time flows from left to right.
+    </div>
+
+    <script>
+        // ========================================
+        // CONFIGURATION PARAMETERS
+        // ========================================
+        const CONFIG = {
+            // ==========================================
+            // GENERAL: Fundamental Settings
+            // ==========================================
+            GENERAL: {
+                REFERENCE_TONE: 440                // A4 reference tone frequency (Hz) - always treated as A4
+            },
+            
+            // ==========================================
+            // SHARED: Audio Driver & Analysis Settings
+            // ==========================================
+            AUDIO: {
+                FFT_SIZE: 8192*2,                    // FFT window size (larger = better frequency resolution)
+                SMOOTHING: 0.99,                   // Time smoothing constant (0-1), lower = less smoothing
+                ECHO_CANCELLATION: false,          // Microphone echo cancellation
+                NOISE_SUPPRESSION: false,          // Microphone noise suppression
+                AUTO_GAIN_CONTROL: false           // Microphone automatic gain control
+            },
+            
+            // ==========================================
+            // SHARED: Display Settings
+            // ==========================================
+            DISPLAY: {
+                CANVAS_WIDTH: 1200,                 // Canvas width in pixels
+                CANVAS_HEIGHT: 800,                // Canvas height in pixels
+                AXIS_MARGIN: 60                    // Space for axes labels (pixels)
+            },
+            
+            // ==========================================
+            // PLOT-SPECIFIC: Spectrogram
+            // ==========================================
+            SPECTROGRAM: {
+                DURATION: 30,                      // Time window in seconds
+                UPDATE_INTERVAL: 250,              // Update interval in ms (~0.25s windows)
+                MIN_FREQ: 20,                      // Minimum frequency to display (Hz)
+                MAX_FREQ: 20000,                   // Maximum frequency to display (Hz)
+            },
+            
+            // ==========================================
+            // PLOT-SPECIFIC: Live FFT
+            // ==========================================
+            FFT: {
+                UPDATE_INTERVAL: 50,               // Update interval in ms (faster refresh)
+                MIN_FREQ: 20,                      // Minimum frequency to display (Hz)
+                MAX_FREQ: 20000,                   // Maximum frequency to display (Hz)
+            },
+            
+            // ==========================================
+            // PLOT-SPECIFIC: Circular Octave Plot
+            // ==========================================
+            CIRCULAR: {
+                UPDATE_INTERVAL: 50,               // Update interval in ms (faster refresh)
+                BINS_PER_TONE: 5,                  // Number of bins per semitone (will be rounded to odd: 1,3,5,7,9,11)
+                MIN_FREQ: 27.5,                    // A0 - lowest note to consider (Hz)
+                MAX_FREQ: 4000,                    // Maximum frequency to display (Hz)
+                RADIUS_INNER: 120,                  // Inner radius for circular plot (pixels)
+                RADIUS_OUTER: 200,                 // Outer radius for circular plot (pixels)
+                SMOOTHING_TIME: 1.5,               // Time constant for exponential smoothing (seconds)
+                LOWER_NOISE_GATE: 15.0             // Absolute threshold below which values are cut to zero (0-255 scale)
+            },
+            
+            // ==========================================
+            // PLOT-SPECIFIC: Single Semitone Zoom
+            // ==========================================
+            SINGLE: {
+                UPDATE_INTERVAL: 50,               // Update interval in ms (faster refresh)
+                N_BINS: 25,                         // Number of bins covering ±50 cents (will be rounded to odd number)
+                MIN_FREQ: 27.5,                    // Minimum frequency to consider for analysis (Hz)
+                MAX_FREQ: 4000,                    // Maximum frequency to consider for analysis (Hz)
+                RADIUS_INNER: 120,                  // Inner radius for circular plot (pixels)
+                RADIUS_OUTER: 200,                 // Outer radius for circular plot (pixels)
+                SMOOTHING_TIME: 0.8,               // Time constant for exponential smoothing (seconds)
+                LOWER_NOISE_GATE: 15.0             // Absolute threshold below which values are cut to zero (0-255 scale)
+            },
+            
+            // ==========================================
+            // DEBUG: Mock Data
+            // ==========================================
+            MOCK_DATA: {
+                ENABLED: false,                     // Set to true to enable mock data
+                // List of test tones: [semitone, octave, cents, power_perc]
+                // semitone: 0=A, 1=A#, 2=B, 3=C, 4=C#, 5=D, 6=D#, 7=E, 8=F, 9=F#, 10=G, 11=G#
+                // octave: 0 means A=440Hz, -1 means A=220Hz, +1 means A=880Hz
+                // cents: pitch offset in cents (-50 to +50 typical)
+                // power_perc: amplitude as percentage (1.0 = 100% = 255)
+                TEST_TONES: [
+                    [0, 2, 0, 0.9],
+                    [0, 1, 0, 1.0],
+                    [0, 0, 0, 0.9],
+                    [0, -1, 0, 0.8],
+                    [0, -2, 0, 0.7],
+                    [0, -3, 0, 0.6]
+                ]
+            }
+        };
+        
+        // Validate and enforce odd BINS_PER_TONE (must be 1, 3, 5, 7, 9, or 11)
+        CONFIG.CIRCULAR.BINS_PER_TONE = Math.max(1, Math.min(11, Math.round((CONFIG.CIRCULAR.BINS_PER_TONE - 1) / 2) * 2 + 1));
+        
+        // ========================================
+        // GLOBAL VARIABLES
+        // ========================================
+        let audioContext;
+        let analyser;
+        let microphone;
+        let animationId;
+        let spectrogramData = [];
+        let startTime;
+        let smoothedCircularHistogram = null; // Smoothed values for circular plot
+        let circularNormalizationVector = null; // Static normalization for bin density
+        let smoothedSingleHistogram = null; // Smoothed values for single semitone plot
+        let singleNormalizationVector = null; // Static normalization for single semitone bin density
+        
+        const canvas = document.getElementById('spectrogram');
+        const ctx = canvas.getContext('2d');
+        const micSelect = document.getElementById('micSelect');
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const plotType = document.getElementById('plotType');
+        const infoText = document.getElementById('infoText');
+        
+        canvas.width = CONFIG.DISPLAY.CANVAS_WIDTH;
+        canvas.height = CONFIG.DISPLAY.CANVAS_HEIGHT;
+        
+        const WIDTH = canvas.width;
+        const HEIGHT = canvas.height;
+        const AXIS_MARGIN = CONFIG.DISPLAY.AXIS_MARGIN;
+        const PLOT_WIDTH = WIDTH - AXIS_MARGIN;
+        const PLOT_HEIGHT = HEIGHT - AXIS_MARGIN;
+        
+        // Get list of audio input devices
+        async function getMicrophones() {
+            try {
+                // Request permissions first
+                await navigator.mediaDevices.getUserMedia({ audio: true });
+                
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const audioInputs = devices.filter(device => device.kind === 'audioinput');
+                
+                micSelect.innerHTML = '<option value="">Select Microphone</option>';
+                audioInputs.forEach(device => {
+                    const option = document.createElement('option');
+                    option.value = device.deviceId;
+                    option.textContent = device.label || `Microphone ${micSelect.options.length}`;
+                    micSelect.appendChild(option);
+                });
+                
+                // Auto-select first mic if available
+                if (audioInputs.length > 0) {
+                    micSelect.selectedIndex = 1;
+                }
+            } catch (err) {
+                console.error('Error accessing microphones:', err);
+                alert('Error accessing microphones. Please grant permission.');
+            }
+        }
+        
+        // Start audio capture and visualization
+        async function startAudio() {
+            const deviceId = micSelect.value;
+            if (!deviceId) {
+                alert('Please select a microphone first');
+                return;
+            }
+            
+            try {
+                // Create audio context
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                
+                // Get microphone stream
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        deviceId: { exact: deviceId },
+                        echoCancellation: CONFIG.AUDIO.ECHO_CANCELLATION,
+                        noiseSuppression: CONFIG.AUDIO.NOISE_SUPPRESSION,
+                        autoGainControl: CONFIG.AUDIO.AUTO_GAIN_CONTROL
+                    }
+                });
+                
+                // Create analyser node with larger FFT for ~1s resolution
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = CONFIG.AUDIO.FFT_SIZE;
+                analyser.smoothingTimeConstant = CONFIG.AUDIO.SMOOTHING;
+                
+                // Connect microphone to analyser
+                microphone = audioContext.createMediaStreamSource(stream);
+                microphone.connect(analyser);
+                
+                // Reset spectrogram data
+                spectrogramData = [];
+                startTime = Date.now();
+                
+                // Start visualization
+                visualize();
+                
+                // Update UI
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+                micSelect.disabled = true;
+            } catch (err) {
+                console.error('Error starting audio:', err);
+                alert('Error accessing microphone: ' + err.message);
+            }
+        }
+        
+        // Stop audio capture
+        function stopAudio() {
+            if (animationId) {
+                cancelAnimationFrame(animationId);
+            }
+            
+            if (microphone && microphone.mediaStream) {
+                microphone.mediaStream.getTracks().forEach(track => track.stop());
+            }
+            
+            if (audioContext) {
+                audioContext.close();
+            }
+            
+            // Update UI
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            micSelect.disabled = false;
+            
+            // Reset smoothed histogram
+            smoothedCircularHistogram = null;
+            circularNormalizationVector = null;
+            smoothedSingleHistogram = null;
+            singleNormalizationVector = null;
+            
+            // Clear canvas
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, WIDTH, HEIGHT);
+        }
+        
+        // Helper: Convert frequency to logarithmic Y position
+        function freqToLogY(freq, plotConfig) {
+            const minLog = Math.log10(plotConfig.MIN_FREQ);
+            const maxLog = Math.log10(plotConfig.MAX_FREQ);
+            const freqLog = Math.log10(Math.max(freq, plotConfig.MIN_FREQ));
+            const normalized = (freqLog - minLog) / (maxLog - minLog);
+            return PLOT_HEIGHT * (1 - normalized); // Inverted (low freq at bottom)
+        }
+        
+        // Helper: Get octaves around chamber tone
+        function getOctaves(plotConfig) {
+            const octaves = [];
+            let freq = CONFIG.GENERAL.REFERENCE_TONE;
+            
+            // Go down in octaves
+            while (freq >= plotConfig.MIN_FREQ) {
+                octaves.unshift(freq);
+                freq /= 2;
+            }
+            
+            // Go up in octaves
+            freq = CONFIG.GENERAL.REFERENCE_TONE * 2;
+            while (freq <= plotConfig.MAX_FREQ) {
+                octaves.push(freq);
+                freq *= 2;
+            }
+            
+            return octaves;
+        }
+        
+        // Helper: Convert frequency to pitch class and cents offset
+        // Returns: {pitchClass: 0-11, centsOffset: cents from nearest semitone, binFloat: exact bin position}
+        function freqToPitchBin(freq) {
+            const A4 = CONFIG.GENERAL.REFERENCE_TONE;
+            const semitones = 12 * Math.log2(freq / A4);
+            
+            // Normalize to pitch class (0-11, where 0=A, 1=A#, 2=B, etc.)
+            const nearestSemitone = Math.round(semitones);
+            const pitchClass = ((nearestSemitone % 12) + 12) % 12;
+            
+            // Calculate cents offset from nearest semitone (-50 to +50 cents)
+            const centsOffset = (semitones - nearestSemitone) * 100;
+            
+            // Calculate exact bin position as a float
+            // For BINS_PER_TONE bins (must be odd), pure semitone (0 cents) is at center of middle bin
+            // For BINS_PER_TONE=5: bins are [-50,-30], [-30,-10], [-10,+10], [+10,+30], [+30,+50]
+            const binsPerTone = CONFIG.CIRCULAR.BINS_PER_TONE;
+            const binInPitchClass = (centsOffset * binsPerTone + (binsPerTone - 1) * 50) / 100;
+            const binFloat = pitchClass * binsPerTone + binInPitchClass;
+            
+            return { pitchClass, centsOffset, binFloat };
+        }
+        
+        // Helper: Compute static normalization vector for circular histogram
+        // Accounts for varying number of FFT bins mapping to each circular bin
+        function computeNormalizationVector(freqPerBin) {
+            const numBins = 12 * CONFIG.CIRCULAR.BINS_PER_TONE;
+            const normVector = new Float32Array(numBins);
+            
+            // Count how many FFT bins contribute to each circular bin
+            const maxFreq = audioContext.sampleRate / 2;
+            const numFFTBins = Math.floor(maxFreq / freqPerBin);
+            
+            for (let i = 0; i < numFFTBins; i++) {
+                const freq = i * freqPerBin;
+                
+                if (freq < CONFIG.CIRCULAR.MIN_FREQ || freq > CONFIG.CIRCULAR.MAX_FREQ) continue;
+                if (freq === 0) continue;
+                
+                const { binFloat } = freqToPitchBin(freq);
+                
+                // Linear interpolation weights
+                const bin1 = Math.floor(binFloat) % numBins;
+                const bin2 = (Math.floor(binFloat) + 1) % numBins;
+                const weight2 = binFloat - Math.floor(binFloat);
+                const weight1 = 1 - weight2;
+                
+                normVector[bin1] += weight1;
+                normVector[bin2] += weight2;
+            }
+            
+            // Avoid division by zero
+            for (let i = 0; i < numBins; i++) {
+                if (normVector[i] === 0) normVector[i] = 1;
+            }
+            
+            return normVector;
+        }
+        
+        // Helper: Create circular histogram from FFT data with interpolation
+        // Pipeline: FFT bins → interpolated mapping → static normalization
+        function createCircularHistogram(dataArray, freqPerBin) {
+            const numBins = 12 * CONFIG.CIRCULAR.BINS_PER_TONE; // 120 bins
+            const histogram = new Float32Array(numBins);
+            
+            // Compute normalization vector if needed
+            if (circularNormalizationVector === null) {
+                circularNormalizationVector = computeNormalizationVector(freqPerBin);
+            }
+            
+            // Map FFT bins to circular histogram with linear interpolation
+            for (let i = 0; i < dataArray.length; i++) {
+                const freq = i * freqPerBin;
+                
+                if (freq < CONFIG.CIRCULAR.MIN_FREQ || freq > CONFIG.CIRCULAR.MAX_FREQ) continue;
+                if (freq === 0) continue;
+                
+                const value = dataArray[i];
+                if (value === 0) continue; // Skip silent bins
+                
+                const { binFloat } = freqToPitchBin(freq);
+                
+                // Linear interpolation between adjacent bins
+                const bin1 = Math.floor(binFloat) % numBins;
+                const bin2 = (Math.floor(binFloat) + 1) % numBins;
+                const weight2 = binFloat - Math.floor(binFloat);
+                const weight1 = 1 - weight2;
+                
+                // Distribute value with interpolation weights
+                histogram[bin1] += value * weight1;
+                histogram[bin2] += value * weight2;
+            }
+            
+            // Apply static normalization to account for bin density
+            for (let i = 0; i < numBins; i++) {
+                histogram[i] /= circularNormalizationVector[i];
+            }
+            
+            return histogram;
+        }
+        
+        // Helper: Apply exponential moving average smoothing to histogram
+        function smoothHistogram(newHistogram, deltaTime) {
+            const numBins = newHistogram.length;
+            
+            // Initialize on first call
+            if (smoothedCircularHistogram === null || smoothedCircularHistogram.length !== numBins) {
+                smoothedCircularHistogram = new Float32Array(newHistogram);
+                return smoothedCircularHistogram;
+            }
+            
+            // Calculate smoothing factor (alpha)
+            // alpha = 1 means instant response, alpha = 0 means no change
+            const timeConstant = CONFIG.CIRCULAR.SMOOTHING_TIME;
+            const alpha = Math.min(deltaTime / (timeConstant + deltaTime), 1.0);
+            
+            // Apply exponential moving average: smoothed = alpha * new + (1 - alpha) * old
+            for (let i = 0; i < numBins; i++) {
+                smoothedCircularHistogram[i] = alpha * newHistogram[i] + (1 - alpha) * smoothedCircularHistogram[i];
+            }
+            
+            return smoothedCircularHistogram;
+        }
+        
+        // Helper: Convert frequency to bin position for single semitone plot
+        // Returns: {centsOffset: cents from reference tone, binFloat: exact bin position}
+        function freqToSingleBin(freq) {
+            const refTone = CONFIG.GENERAL.REFERENCE_TONE;
+            const semitones = 12 * Math.log2(freq / refTone);
+            
+            // Calculate cents offset from reference tone (-∞ to +∞, but we only use ±50)
+            const centsOffset = semitones * 100;
+            
+            // Calculate exact bin position as a float
+            // N_BINS bins cover [-50, +50] cents
+            // Bin width = 100 / N_BINS cents
+            // For N_BINS=100: each bin is 1 cent wide, centered at ..., -1.5, -0.5, +0.5, +1.5, ...
+            const nBins = CONFIG.SINGLE.N_BINS;
+            const binWidth = 100 / nBins; // cents per bin
+            // Map cents to bin index: -50 cents → bin 0, 0 cents → bin N_BINS/2, +50 cents → bin N_BINS
+            const binFloat = (centsOffset + 50) / binWidth;
+            
+            return { centsOffset, binFloat };
+        }
+        
+        // Helper: Compute static normalization vector for single semitone histogram
+        function computeSingleNormalizationVector(freqPerBin) {
+            const numBins = CONFIG.SINGLE.N_BINS;
+            const normVector = new Float32Array(numBins);
+            
+            // Count how many FFT bins contribute to each single semitone bin
+            const maxFreq = audioContext.sampleRate / 2;
+            const numFFTBins = Math.floor(maxFreq / freqPerBin);
+            
+            for (let i = 0; i < numFFTBins; i++) {
+                const freq = i * freqPerBin;
+                
+                if (freq < CONFIG.SINGLE.MIN_FREQ || freq > CONFIG.SINGLE.MAX_FREQ) continue;
+                if (freq === 0) continue;
+                
+                const { binFloat } = freqToSingleBin(freq);
+                
+                // Only consider bins within our range [-50, +50] cents
+                if (binFloat < 0 || binFloat >= numBins) continue;
+                
+                // Linear interpolation weights
+                const bin1 = Math.floor(binFloat);
+                const bin2 = Math.min(bin1 + 1, numBins - 1);
+                const weight2 = binFloat - Math.floor(binFloat);
+                const weight1 = 1 - weight2;
+                
+                if (bin1 >= 0 && bin1 < numBins) normVector[bin1] += weight1;
+                if (bin2 >= 0 && bin2 < numBins) normVector[bin2] += weight2;
+            }
+            
+            // Avoid division by zero
+            for (let i = 0; i < numBins; i++) {
+                if (normVector[i] === 0) normVector[i] = 1;
+            }
+            
+            return normVector;
+        }
+        
+        // Helper: Create single semitone histogram from FFT data with interpolation
+        // Pipeline: FFT bins → interpolated mapping → static normalization
+        function createSingleHistogram(dataArray, freqPerBin) {
+            const numBins = CONFIG.SINGLE.N_BINS;
+            const histogram = new Float32Array(numBins);
+            
+            // Compute normalization vector if needed
+            if (singleNormalizationVector === null) {
+                singleNormalizationVector = computeSingleNormalizationVector(freqPerBin);
+            }
+            
+            // Map FFT bins to single semitone histogram with linear interpolation
+            for (let i = 0; i < dataArray.length; i++) {
+                const freq = i * freqPerBin;
+                
+                if (freq < CONFIG.SINGLE.MIN_FREQ || freq > CONFIG.SINGLE.MAX_FREQ) continue;
+                if (freq === 0) continue;
+                
+                const value = dataArray[i];
+                if (value === 0) continue; // Skip silent bins
+                
+                const { binFloat } = freqToSingleBin(freq);
+                
+                // Only consider bins within our range [-50, +50] cents
+                if (binFloat < 0 || binFloat >= numBins) continue;
+                
+                // Linear interpolation between adjacent bins
+                const bin1 = Math.floor(binFloat);
+                const bin2 = Math.min(bin1 + 1, numBins - 1);
+                const weight2 = binFloat - Math.floor(binFloat);
+                const weight1 = 1 - weight2;
+                
+                // Distribute value with interpolation weights
+                if (bin1 >= 0 && bin1 < numBins) histogram[bin1] += value * weight1;
+                if (bin2 >= 0 && bin2 < numBins) histogram[bin2] += value * weight2;
+            }
+            
+            // Apply static normalization to account for bin density
+            for (let i = 0; i < numBins; i++) {
+                histogram[i] /= singleNormalizationVector[i];
+            }
+            
+            return histogram;
+        }
+        
+        // Helper: Apply exponential moving average smoothing to single semitone histogram
+        function smoothSingleHistogram(newHistogram, deltaTime) {
+            const numBins = newHistogram.length;
+            
+            // Initialize on first call
+            if (smoothedSingleHistogram === null || smoothedSingleHistogram.length !== numBins) {
+                smoothedSingleHistogram = new Float32Array(newHistogram);
+                return smoothedSingleHistogram;
+            }
+            
+            // Calculate smoothing factor (alpha)
+            const timeConstant = CONFIG.SINGLE.SMOOTHING_TIME;
+            const alpha = Math.min(deltaTime / (timeConstant + deltaTime), 1.0);
+            
+            // Apply exponential moving average
+            for (let i = 0; i < numBins; i++) {
+                smoothedSingleHistogram[i] = alpha * newHistogram[i] + (1 - alpha) * smoothedSingleHistogram[i];
+            }
+            
+            return smoothedSingleHistogram;
+        }
+        
+        // Helper: Convert semitone + octave + cents to FFT bin index
+        // semitone: 0=A, 1=A#, 2=B, 3=C, 4=C#, 5=D, 6=D#, 7=E, 8=F, 9=F#, 10=G, 11=G#
+        // octave: 0 means A=CONFIG.GENERAL.REFERENCE_TONE Hz, -1 means half that, +1 means double, etc.
+        // cents: pitch offset in cents (-50 to +50 typical)
+        // Returns: FFT bin index
+        function semitoneToFFTBin(semitone, octave, cents, sampleRate, numFFTBins) {
+            // Calculate base frequency from semitone and octave
+            // For octave 0, semitone 0 (A) = CONFIG.GENERAL.REFERENCE_TONE Hz
+            // Formula: freq = REFERENCE_TONE * 2^(octave + semitone/12)
+            const baseSemitones = octave * 12 + semitone;
+            const baseFreq = CONFIG.GENERAL.REFERENCE_TONE * Math.pow(2, baseSemitones / 12);
+            
+            // Apply cents offset
+            // Formula: freq_final = freq_base * 2^(cents/1200)
+            const finalFreq = baseFreq * Math.pow(2, cents / 1200);
+            
+            // Convert frequency to FFT bin index
+            const maxFreq = sampleRate / 2;
+            const freqPerBin = maxFreq / numFFTBins;
+            const binIndex = Math.round(finalFreq / freqPerBin);
+            
+            return binIndex;
+        }
+        
+        // Helper: Replace dataArray with mock data for debugging
+        function mockDataArray(dataArray, sampleRate) {
+            if (!CONFIG.MOCK_DATA.ENABLED) return;
+            
+            // Clear all data
+            dataArray.fill(0);
+            
+            // Process each test tone from configuration
+            CONFIG.MOCK_DATA.TEST_TONES.forEach(tone => {
+                const [semitone, octave, cents, powerPerc] = tone;
+                
+                // Convert semitone + octave + cents to FFT bin index
+                const targetBin = semitoneToFFTBin(semitone, octave, cents, sampleRate, dataArray.length);
+                
+                // Convert power percentage to amplitude (0-255)
+                const amplitude = Math.round(powerPerc * 255);
+                
+                // Set amplitude at target frequency
+                if (targetBin >= 0 && targetBin < dataArray.length) {
+                    dataArray[targetBin] = Math.max(0, Math.min(255, amplitude));
+                }
+            });
+        }
+        
+        // Visualize spectrogram or FFT
+        function visualize() {
+            const bufferLength = analyser.frequencyBinCount;
+            const dataArray = new Uint8Array(bufferLength);
+            let lastUpdate = Date.now();
+            let lastDrawTime = Date.now();
+            
+            function draw() {
+                animationId = requestAnimationFrame(draw);
+                
+                const currentPlot = plotType.value;
+                const now = Date.now();
+                const deltaTime = (now - lastDrawTime) / 1000; // Time since last draw in seconds
+                lastDrawTime = now;
+                
+                let updateInterval;
+                if (currentPlot === 'spectrogram') {
+                    updateInterval = CONFIG.SPECTROGRAM.UPDATE_INTERVAL;
+                } else if (currentPlot === 'circular') {
+                    updateInterval = CONFIG.CIRCULAR.UPDATE_INTERVAL;
+                } else if (currentPlot === 'single') {
+                    updateInterval = CONFIG.SINGLE.UPDATE_INTERVAL;
+                } else {
+                    updateInterval = CONFIG.FFT.UPDATE_INTERVAL;
+                }
+                
+                // Update data based on plot-specific interval
+                if (now - lastUpdate >= updateInterval) {
+                    analyser.getByteFrequencyData(dataArray);
+                    mockDataArray(dataArray, audioContext.sampleRate);
+                    
+                    if (currentPlot === 'spectrogram') {
+                        // Add new column with timestamp
+                        spectrogramData.push({
+                            data: Array.from(dataArray),
+                            timestamp: (now - startTime) / 1000 // seconds
+                        });
+                        
+                        // Keep only last SPECTROGRAM.DURATION seconds
+                        const cutoffTime = (now - startTime) / 1000 - CONFIG.SPECTROGRAM.DURATION;
+                        spectrogramData = spectrogramData.filter(d => d.timestamp > cutoffTime);
+                    }
+                    
+                    lastUpdate = now;
+                }
+                
+                // Clear canvas
+                ctx.fillStyle = '#000';
+                ctx.fillRect(0, 0, WIDTH, HEIGHT);
+                
+                if (currentPlot === 'spectrogram') {
+                    drawSpectrogram();
+                } else if (currentPlot === 'circular') {
+                    // Get fresh data for circular plot
+                    analyser.getByteFrequencyData(dataArray);
+                    mockDataArray(dataArray, audioContext.sampleRate);
+                    drawCircularPlot(dataArray, deltaTime);
+                } else if (currentPlot === 'single') {
+                    // Get fresh data for single semitone plot
+                    analyser.getByteFrequencyData(dataArray);
+                    mockDataArray(dataArray, audioContext.sampleRate);
+                    drawSingleSemitonePlot(dataArray, deltaTime);
+                } else {
+                    // Get fresh data for live FFT
+                    analyser.getByteFrequencyData(dataArray);
+                    mockDataArray(dataArray, audioContext.sampleRate);
+                    drawLiveFFT(dataArray);
+                }
+            }
+            
+            function drawSpectrogram() {
+                if (spectrogramData.length === 0) return;
+                
+                const maxFreq = audioContext.sampleRate / 2;
+                const freqPerBin = maxFreq / dataArray.length;
+                
+                // Calculate the time range we actually have
+                const oldestTime = spectrogramData[0].timestamp;
+                const newestTime = spectrogramData[spectrogramData.length - 1].timestamp;
+                const actualDuration = newestTime - oldestTime;
+                
+                // Calculate column width based on fixed time scale (not stretched)
+                const columnWidth = PLOT_WIDTH / CONFIG.SPECTROGRAM.DURATION;
+                
+                // Draw spectrogram with logarithmic frequency scale
+                for (let i = 0; i < spectrogramData.length; i++) {
+                    const column = spectrogramData[i].data;
+                    const timestamp = spectrogramData[i].timestamp;
+                    
+                    // Calculate X position: align to right side (0s = right edge)
+                    // Most recent data at right, older data to the left
+                    const timeFromNewest = newestTime - timestamp;
+                    const xPos = PLOT_WIDTH - timeFromNewest * (PLOT_WIDTH / CONFIG.SPECTROGRAM.DURATION);
+                    
+                    // Draw each frequency bin
+                    for (let binIdx = 0; binIdx < column.length; binIdx++) {
+                        const freq = binIdx * freqPerBin;
+                        
+                        // Skip frequencies outside our range
+                        if (freq < CONFIG.SPECTROGRAM.MIN_FREQ || freq > CONFIG.SPECTROGRAM.MAX_FREQ) continue;
+                        
+                        const value = column[binIdx];
+                        const nextFreq = (binIdx + 1) * freqPerBin;
+                        
+                        // Calculate Y positions using log scale
+                        const y1 = freqToLogY(freq, CONFIG.SPECTROGRAM);
+                        const y2 = freqToLogY(nextFreq, CONFIG.SPECTROGRAM);
+                        const barHeight = Math.max(Math.abs(y2 - y1), 1);
+                        
+                        // Color mapping (from blue to red based on amplitude)
+                        const hue = 240 - (value / 255) * 240;
+                        const saturation = 100;
+                        const lightness = (value / 255) * 50;
+                        
+                        ctx.fillStyle = `hsl(${hue}, ${saturation}%, ${lightness}%)`;
+                        ctx.fillRect(AXIS_MARGIN + xPos, y1, columnWidth + 1, barHeight);
+                    }
+                }
+                
+                // Draw axes
+                drawSpectrogramAxes();
+            }
+            
+            function drawLiveFFT(dataArray) {
+                const maxFreq = audioContext.sampleRate / 2;
+                const freqPerBin = maxFreq / dataArray.length;
+                
+                // Draw FFT with logarithmic frequency scale
+                ctx.fillStyle = '#4CAF50';
+                ctx.strokeStyle = '#66FF66';
+                ctx.lineWidth = 2;
+                
+                ctx.beginPath();
+                let firstPoint = true;
+                
+                for (let binIdx = 0; binIdx < dataArray.length; binIdx++) {
+                    const freq = binIdx * freqPerBin;
+                    
+                    // Skip frequencies outside our range
+                    if (freq < CONFIG.FFT.MIN_FREQ || freq > CONFIG.FFT.MAX_FREQ) continue;
+                    
+                    const value = dataArray[binIdx];
+                    const barHeight = (value / 255) * (PLOT_HEIGHT - 10); // Leave 10px margin at top
+                    
+                    // Map frequency to X position using log scale
+                    const minLog = Math.log10(CONFIG.FFT.MIN_FREQ);
+                    const maxLog = Math.log10(CONFIG.FFT.MAX_FREQ);
+                    const freqLog = Math.log10(freq);
+                    const normalized = (freqLog - minLog) / (maxLog - minLog);
+                    const x = AXIS_MARGIN + normalized * PLOT_WIDTH;
+                    const y = PLOT_HEIGHT - barHeight;
+                    
+                    if (firstPoint) {
+                        ctx.moveTo(x, y);
+                        firstPoint = false;
+                    } else {
+                        ctx.lineTo(x, y);
+                    }
+                }
+                ctx.stroke();
+                
+                // Draw axes
+                drawFFTAxes();
+            }
+            
+            function drawCircularPlot(dataArray, deltaTime) {
+                const maxFreq = audioContext.sampleRate / 2;
+                const freqPerBin = maxFreq / dataArray.length;
+                
+                // Create circular histogram
+                const rawHistogram = createCircularHistogram(dataArray, freqPerBin);
+                
+                // Apply temporal smoothing
+                const histogram = smoothHistogram(rawHistogram, deltaTime);
+                const numBins = histogram.length;
+                
+                // Center of the plot
+                const centerX = WIDTH / 2;
+                const centerY = HEIGHT / 2;
+                const innerRadius = CONFIG.CIRCULAR.RADIUS_INNER;
+                const outerRadius = CONFIG.CIRCULAR.RADIUS_OUTER;
+                const lowerGate = CONFIG.CIRCULAR.LOWER_NOISE_GATE;
+                
+                // Apply absolute lower noise gate
+                const gatedHistogram = new Float32Array(numBins);
+                for (let i = 0; i < numBins; i++) {
+                    gatedHistogram[i] = histogram[i] > lowerGate ? histogram[i] : 0;
+                }
+                
+                // Find max value for dynamic normalization
+                let maxValue = 0;
+                for (let i = 0; i < numBins; i++) {
+                    maxValue = Math.max(maxValue, gatedHistogram[i]);
+                }
+                
+                // Draw circular bars
+                const anglePerBin = (2 * Math.PI) / numBins;
+                const noteNames = ['A', 'A#', 'B', 'C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#'];
+                
+                for (let i = 0; i < numBins; i++) {
+                    const value = gatedHistogram[i];
+                    // Dynamic normalization by current max
+                    const normalizedValue = maxValue > 0 ? value / maxValue : 0;
+                    
+                    // Angle: start at top (A) and go clockwise
+                    const angle = -Math.PI / 2 + i * anglePerBin;
+                    const nextAngle = angle + anglePerBin;
+                    
+                    // Radius based on amplitude
+                    const radius = innerRadius + normalizedValue * (outerRadius - innerRadius);
+                    
+                    // Color based on pitch class (0-11)
+                    const pitchClass = Math.floor(i / CONFIG.CIRCULAR.BINS_PER_TONE);
+                    const hue = (pitchClass / 12) * 360;
+                    const saturation = 80;
+                    const lightness = 50; // Constant lightness, brightness controlled by radius only
+                    
+                    ctx.fillStyle = `hsl(${hue}, ${saturation}%, ${lightness}%)`;
+                    
+                    // Draw wedge
+                    ctx.beginPath();
+                    ctx.arc(centerX, centerY, radius, angle, nextAngle);
+                    ctx.arc(centerX, centerY, innerRadius, nextAngle, angle, true);
+                    ctx.closePath();
+                    ctx.fill();
+                    
+                    // Draw outline for major note boundaries
+                    if (i % CONFIG.CIRCULAR.BINS_PER_TONE === 0) {
+                        ctx.strokeStyle = '#fff';
+                        ctx.lineWidth = 2;
+                        ctx.beginPath();
+                        ctx.moveTo(centerX + innerRadius * Math.cos(angle), centerY + innerRadius * Math.sin(angle));
+                        ctx.lineTo(centerX + (outerRadius + 10) * Math.cos(angle), centerY + (outerRadius + 10) * Math.sin(angle));
+                        ctx.stroke();
+                    }
+                }
+                
+                // Draw note labels
+                ctx.fillStyle = '#fff';
+                ctx.font = '14px Arial';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                
+                const binsPerTone = CONFIG.CIRCULAR.BINS_PER_TONE;
+                const centPerBin = 100 / binsPerTone;
+                
+                // Draw main note labels
+                for (let i = 0; i < 12; i++) {
+                    // Center of this note (middle bin)
+                    const centerBin = i * binsPerTone + binsPerTone / 2;
+                    const angle = -Math.PI / 2 + centerBin * anglePerBin;
+                    const labelRadius = outerRadius + 30;
+                    const x = centerX + labelRadius * Math.cos(angle);
+                    const y = centerY + labelRadius * Math.sin(angle);
+                    
+                    // Highlight chamber tone (A)
+                    if (noteNames[i] === 'A') {
+                        ctx.fillStyle = '#FFD700';
+                        ctx.font = 'bold 16px Arial';
+                    } else {
+                        ctx.fillStyle = '#fff';
+                        ctx.font = '14px Arial';
+                    }
+                    
+                    ctx.fillText(noteNames[i], x, y);
+                }
+                
+                // Draw cent labels for bin edges
+                ctx.fillStyle = '#888';
+                ctx.font = '9px Arial';
+                for (let i = 0; i < 12; i++) {
+                    for (let b = 0; b <= binsPerTone; b++) {
+                        // Calculate the edge position (between bins)
+                        const edgeBinFloat = i * binsPerTone + b;
+                        const angle = -Math.PI / 2 + (edgeBinFloat / (12 * binsPerTone)) * 2 * Math.PI;
+                        
+                        // Calculate cents at this edge
+                        // Edge formula: centsEdge = (b - binsPerTone/2) * (100/binsPerTone)
+                        const centPerBin = 100 / binsPerTone;
+                        const centsEdge = (b - binsPerTone / 2) * centPerBin;
+                        
+                        // Only show edges within [-50, +50] and reduce clutter
+                        if (Math.abs(centsEdge) <= 50 && (binsPerTone <= 5 || b % 2 === 0)) {
+                            let centLabel;
+                            if (Math.abs(centsEdge) < 0.5) {
+                                centLabel = '0';
+                            } else if (centsEdge > 0) {
+                                centLabel = '+' + Math.round(centsEdge);
+                            } else {
+                                centLabel = Math.round(centsEdge).toString();
+                            }
+                            
+                            const labelRadius = outerRadius + 15;
+                            const x = centerX + labelRadius * Math.cos(angle);
+                            const y = centerY + labelRadius * Math.sin(angle);
+                            ctx.fillText(centLabel, x, y);
+                        }
+                    }
+                }
+                
+                // Draw center circle
+                ctx.fillStyle = '#1a1a1a';
+                ctx.beginPath();
+                ctx.arc(centerX, centerY, innerRadius, 0, 2 * Math.PI);
+                ctx.fill();
+                ctx.strokeStyle = '#666';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            }
+            
+            function drawSingleSemitonePlot(dataArray, deltaTime) {
+                const maxFreq = audioContext.sampleRate / 2;
+                const freqPerBin = maxFreq / dataArray.length;
+                
+                // Create single semitone histogram
+                const rawHistogram = createSingleHistogram(dataArray, freqPerBin);
+                
+                // Apply temporal smoothing
+                const histogram = smoothSingleHistogram(rawHistogram, deltaTime);
+                const numBins = histogram.length;
+                
+                // Apply absolute lower noise gate
+                const lowerGate = CONFIG.SINGLE.LOWER_NOISE_GATE;
+                const gatedHistogram = new Float32Array(numBins);
+                for (let i = 0; i < numBins; i++) {
+                    gatedHistogram[i] = histogram[i] > lowerGate ? histogram[i] : 0;
+                }
+                
+                // Find max value for dynamic normalization
+                let maxValue = 0;
+                for (let i = 0; i < numBins; i++) {
+                    maxValue = Math.max(maxValue, gatedHistogram[i]);
+                }
+                
+                // Center of the plot
+                const centerX = WIDTH / 2;
+                const centerY = HEIGHT / 2;
+                const innerRadius = CONFIG.SINGLE.RADIUS_INNER;
+                const outerRadius = CONFIG.SINGLE.RADIUS_OUTER;
+                
+                // Draw circular bars
+                const anglePerBin = (2 * Math.PI) / numBins;
+                const binWidth = 100 / numBins; // cents per bin
+                
+                for (let i = 0; i < numBins; i++) {
+                    const value = gatedHistogram[i];
+                    // Dynamic normalization by current max
+                    const normalizedValue = maxValue > 0 ? value / maxValue : 0;
+                    
+                    // Calculate the cent range for this bin using simple formula
+                    // For N_BINS=5: [-10,+10), [+10,+30), [+30,+50), [+50→-50,-30), [-30,-10)
+                    // For N_BINS=4: [-12.5,+12.5), [+12.5,+37.5), [+37.5→-37.5,-12.5), [-12.5,+12.5)
+                    const centStart = -binWidth / 2 + i * binWidth;
+                    const centEnd = binWidth / 2 + i * binWidth;
+                    
+                    // Map cents to angle: 0 cents at top (-π/2), increasing clockwise
+                    const angle = -Math.PI / 2 + (centStart / 100) * 2 * Math.PI;
+                    const nextAngle = -Math.PI / 2 + (centEnd / 100) * 2 * Math.PI;
+                    
+                    // Radius based on amplitude
+                    const radius = innerRadius + normalizedValue * (outerRadius - innerRadius);
+                    
+                    // Color based on distance from 0 cents (top)
+                    // Calculate angular distance from top (0 cents is at -π/2)
+                    const binAngle = -Math.PI / 2 + ((centStart + centEnd) / 2 / 100) * 2 * Math.PI;
+                    // Normalize to [0, π] - distance from top
+                    let angularDist = Math.abs(binAngle - (-Math.PI / 2));
+                    if (angularDist > Math.PI) angularDist = 2 * Math.PI - angularDist;
+                    // Map to [0, 1] where 0 is top (0 cents) and 1 is bottom (±50 cents)
+                    const distFactor = angularDist / Math.PI;
+                    
+                    // Green (120) at top, red (0) at bottom
+                    const hue = 120 * (1 - distFactor);
+                    const saturation = 80;
+                    const lightness = 50; // Constant lightness, brightness controlled by radius only
+                    
+                    ctx.fillStyle = `hsl(${hue}, ${saturation}%, ${lightness}%)`;
+                    
+                    // Draw wedge
+                    ctx.beginPath();
+                    ctx.arc(centerX, centerY, radius, angle, nextAngle);
+                    ctx.arc(centerX, centerY, innerRadius, nextAngle, angle, true);
+                    ctx.closePath();
+                    ctx.fill();
+                }
+                
+                // Draw cent markers - one for each bin edge using the formula: -a/2 + i*a
+                const centMarkers = [];
+                for (let i = 0; i <= numBins; i++) {
+                    const cents = -binWidth / 2 + i * binWidth;
+                    centMarkers.push(cents);
+                }
+                
+                // Always include 0 if not already there
+                if (!centMarkers.some(c => Math.abs(c) < 0.001)) {
+                    centMarkers.push(0);
+                    centMarkers.sort((a, b) => a - b);
+                }
+                
+                centMarkers.forEach(cents => {
+                    // Map cents to angle (0 cents at top)
+                    const normalized = cents / 100; // -0.5 to +0.5
+                    const angle = -Math.PI / 2 + normalized * 2 * Math.PI;
+                    
+                    // Draw line for all bin edges
+                    const isZero = Math.abs(cents) < 0.001;
+                    ctx.strokeStyle = isZero ? '#FFD700' : '#fff';
+                    ctx.lineWidth = isZero ? 3 : 1;
+                    ctx.beginPath();
+                    ctx.moveTo(centerX + innerRadius * Math.cos(angle), centerY + innerRadius * Math.sin(angle));
+                    ctx.lineTo(centerX + (outerRadius + 10) * Math.cos(angle), centerY + (outerRadius + 10) * Math.sin(angle));
+                    ctx.stroke();
+                });
+                
+                // Draw cent labels
+                ctx.fillStyle = '#fff';
+                ctx.font = '12px Arial';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                
+                centMarkers.forEach(cents => {
+                    // Wrap cents to [-50, +50] range for display
+                    let displayCents = cents;
+                    if (displayCents > 50) {
+                        displayCents = displayCents - 100;
+                    } else if (displayCents < -50) {
+                        displayCents = displayCents + 100;
+                    }
+                    
+                    const normalized = cents / 100; // -0.5 to +0.5
+                    const angle = -Math.PI / 2 + normalized * 2 * Math.PI;
+                    const labelRadius = outerRadius + 25;
+                    const x = centerX + labelRadius * Math.cos(angle);
+                    const y = centerY + labelRadius * Math.sin(angle);
+                    
+                    if (Math.abs(displayCents) < 0.001) {
+                        ctx.fillStyle = '#FFD700';
+                        ctx.font = 'bold 14px Arial';
+                    } else {
+                        ctx.fillStyle = '#fff';
+                        ctx.font = '12px Arial';
+                    }
+                    
+                    // Format label with ct instead of ¢
+                    let label;
+                    if (Math.abs(displayCents) < 0.001) {
+                        label = '0ct';
+                    } else if (Math.abs(displayCents - 50) < 0.001 || Math.abs(displayCents + 50) < 0.001) {
+                        label = '±50ct'; // Special case for ±50
+                    } else {
+                        label = (displayCents > 0 ? '+' + displayCents.toFixed(1) : displayCents.toFixed(1)) + 'ct';
+                    }
+                    ctx.fillText(label, x, y);
+                });
+                
+                // Draw center circle
+                ctx.fillStyle = '#1a1a1a';
+                ctx.beginPath();
+                ctx.arc(centerX, centerY, innerRadius, 0, 2 * Math.PI);
+                ctx.fill();
+                ctx.strokeStyle = '#666';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            }
+            
+            function drawSpectrogramAxes() {
+                ctx.fillStyle = '#fff';
+                ctx.strokeStyle = '#fff';
+                ctx.font = '12px Arial';
+                ctx.lineWidth = 1;
+                
+                // Y-axis (Frequency) - logarithmic with octave markings
+                ctx.beginPath();
+                ctx.moveTo(AXIS_MARGIN, 0);
+                ctx.lineTo(AXIS_MARGIN, PLOT_HEIGHT);
+                ctx.stroke();
+                
+                const octaves = getOctaves(CONFIG.SPECTROGRAM);
+                
+                // Draw octave markers
+                ctx.strokeStyle = '#666';
+                octaves.forEach(freq => {
+                    const y = freqToLogY(freq, CONFIG.SPECTROGRAM);
+                    
+                    // Draw grid line
+                    ctx.beginPath();
+                    ctx.moveTo(AXIS_MARGIN, y);
+                    ctx.lineTo(WIDTH, y);
+                    ctx.stroke();
+                });
+                
+                // Draw frequency labels
+                ctx.strokeStyle = '#fff';
+                octaves.forEach(freq => {
+                    const y = freqToLogY(freq, CONFIG.SPECTROGRAM);
+                    
+                    ctx.beginPath();
+                    ctx.moveTo(AXIS_MARGIN - 5, y);
+                    ctx.lineTo(AXIS_MARGIN, y);
+                    ctx.stroke();
+                    
+                    ctx.textAlign = 'right';
+                    const label = freq >= 1000 ? (freq / 1000).toFixed(1) + 'k' : Math.round(freq);
+                    ctx.fillStyle = freq === CONFIG.GENERAL.REFERENCE_TONE ? '#FFD700' : '#fff';
+                    ctx.fillText(label + ' Hz', AXIS_MARGIN - 10, y + 4);
+                });
+                
+                // Y-axis label
+                ctx.fillStyle = '#fff';
+                ctx.save();
+                ctx.translate(10, PLOT_HEIGHT / 2);
+                ctx.rotate(-Math.PI / 2);
+                ctx.textAlign = 'center';
+                ctx.fillText('Frequency (Hz, log scale)', 0, 0);
+                ctx.restore();
+                
+                // X-axis (Time)
+                ctx.beginPath();
+                ctx.moveTo(AXIS_MARGIN, PLOT_HEIGHT);
+                ctx.lineTo(WIDTH, PLOT_HEIGHT);
+                ctx.stroke();
+                
+                const timeSteps = 6;
+                for (let i = 0; i <= timeSteps; i++) {
+                    const time = CONFIG.SPECTROGRAM.DURATION - (CONFIG.SPECTROGRAM.DURATION / timeSteps) * i;
+                    const x = AXIS_MARGIN + (i / timeSteps) * PLOT_WIDTH;
+                    
+                    ctx.beginPath();
+                    ctx.moveTo(x, PLOT_HEIGHT);
+                    ctx.lineTo(x, PLOT_HEIGHT + 5);
+                    ctx.stroke();
+                    
+                    ctx.textAlign = 'center';
+                    ctx.fillText(time.toFixed(0) + 's', x, PLOT_HEIGHT + 20);
+                }
+                
+                // X-axis label
+                ctx.textAlign = 'center';
+                ctx.fillText('Time (seconds)', AXIS_MARGIN + PLOT_WIDTH / 2, HEIGHT - 10);
+            }
+            
+            function drawFFTAxes() {
+                ctx.fillStyle = '#fff';
+                ctx.strokeStyle = '#fff';
+                ctx.font = '12px Arial';
+                ctx.lineWidth = 1;
+                
+                // Y-axis (Amplitude)
+                ctx.beginPath();
+                ctx.moveTo(AXIS_MARGIN, 0);
+                ctx.lineTo(AXIS_MARGIN, PLOT_HEIGHT);
+                ctx.stroke();
+                
+                const ampSteps = 5;
+                for (let i = 0; i <= ampSteps; i++) {
+                    const amp = (100 / ampSteps) * i;
+                    const y = PLOT_HEIGHT - (i / ampSteps) * (PLOT_HEIGHT - 10); // Match plot margin
+                    
+                    ctx.beginPath();
+                    ctx.moveTo(AXIS_MARGIN - 5, y);
+                    ctx.lineTo(AXIS_MARGIN, y);
+                    ctx.stroke();
+                    
+                    ctx.textAlign = 'right';
+                    ctx.fillText(Math.round(amp) + '%', AXIS_MARGIN - 10, y + 4);
+                }
+                
+                // Y-axis label
+                ctx.save();
+                ctx.translate(15, PLOT_HEIGHT / 2);
+                ctx.rotate(-Math.PI / 2);
+                ctx.textAlign = 'center';
+                ctx.fillText('Amplitude', 0, 0);
+                ctx.restore();
+                
+                // X-axis (Frequency) - logarithmic with octave markings
+                ctx.beginPath();
+                ctx.moveTo(AXIS_MARGIN, PLOT_HEIGHT);
+                ctx.lineTo(WIDTH, PLOT_HEIGHT);
+                ctx.stroke();
+                
+                const octaves = getOctaves(CONFIG.FFT);
+                const minLog = Math.log10(CONFIG.FFT.MIN_FREQ);
+                const maxLog = Math.log10(CONFIG.FFT.MAX_FREQ);
+                
+                // Draw octave grid lines
+                ctx.strokeStyle = '#444';
+                octaves.forEach(freq => {
+                    const freqLog = Math.log10(freq);
+                    const normalized = (freqLog - minLog) / (maxLog - minLog);
+                    const x = AXIS_MARGIN + normalized * PLOT_WIDTH;
+                    
+                    ctx.beginPath();
+                    ctx.moveTo(x, 0);
+                    ctx.lineTo(x, PLOT_HEIGHT);
+                    ctx.stroke();
+                });
+                
+                // Draw frequency labels with tone names
+                ctx.strokeStyle = '#fff';
+                octaves.forEach(freq => {
+                    const freqLog = Math.log10(freq);
+                    const normalized = (freqLog - minLog) / (maxLog - minLog);
+                    const x = AXIS_MARGIN + normalized * PLOT_WIDTH;
+                    
+                    ctx.beginPath();
+                    ctx.moveTo(x, PLOT_HEIGHT);
+                    ctx.lineTo(x, PLOT_HEIGHT + 5);
+                    ctx.stroke();
+                    
+                    ctx.textAlign = 'center';
+                    
+                    // Calculate octave number relative to A4 (reference tone)
+                    // A4 is defined as CONFIG.GENERAL.REFERENCE_TONE Hz, always called A4
+                    const semitones = Math.round(12 * Math.log2(freq / CONFIG.GENERAL.REFERENCE_TONE));
+                    const octaveNum = 4 + Math.floor(semitones / 12);
+                    const toneName = 'A' + octaveNum;
+                    
+                    const freqLabel = freq >= 1000 ? (freq / 1000).toFixed(1) + 'k' : Math.round(freq);
+                    ctx.fillStyle = freq === CONFIG.GENERAL.REFERENCE_TONE ? '#FFD700' : '#fff';
+                    ctx.fillText(toneName + ' (' + freqLabel + ' Hz)', x, PLOT_HEIGHT + 20);
+                });
+                
+                // X-axis label
+                ctx.fillStyle = '#fff';
+                ctx.textAlign = 'center';
+                ctx.fillText('Frequency (Hz, log scale)', AXIS_MARGIN + PLOT_WIDTH / 2, HEIGHT - 10);
+            }
+            
+            draw();
+        }
+        
+        // Update info text when plot type changes
+        plotType.addEventListener('change', () => {
+            if (plotType.value === 'spectrogram') {
+                infoText.textContent = 'Lower frequencies at the bottom, higher frequencies at the top. Brightness represents amplitude. Time flows from left to right.';
+            } else if (plotType.value === 'circular') {
+                infoText.textContent = 'Circular chromatic plot showing pitch distribution. Each wedge represents 10 cents. 12 colors for 12 semitones. Distance from center = amplitude.';
+            } else if (plotType.value === 'single') {
+                infoText.textContent = `High-resolution view of ±50 cents around ${CONFIG.GENERAL.REFERENCE_TONE} Hz. ${CONFIG.SINGLE.N_BINS} bins with ${(100/CONFIG.SINGLE.N_BINS).toFixed(1)} cent resolution. Green = on pitch, red = off pitch.`;
+            } else {
+                infoText.textContent = 'Live frequency spectrum with logarithmic scale. Octave markers show A-notes relative to reference tone A4.';
+            }
+        });
+        
+        // Event listeners
+        startBtn.addEventListener('click', startAudio);
+        stopBtn.addEventListener('click', stopAudio);
+        
+        // Initialize
+        getMicrophones();
+    </script>
+</body>
+</html>
